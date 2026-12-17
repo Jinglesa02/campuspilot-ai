@@ -205,32 +205,60 @@ app.post('/api/v1/notifications/read-all', authenticate, async (req, res) => {
 });
 
 app.post('/api/v1/documents/upload', authenticate, upload.single('file'), async (req, res) => {
+  let supabase;
+  let uploadedToStorage = false;
+  let documentCreated = false;
+  let id;
+  let path;
   try {
     if (!req.file) return error(res, 400, 'File is required', 'VALIDATION_ERROR');
     const allowed = ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'text/plain'];
     if (!allowed.includes(req.file.mimetype) && !/\.(pdf|docx|txt)$/i.test(req.file.originalname)) return error(res, 400, 'Only PDF, DOCX, and TXT files are supported', 'VALIDATION_ERROR');
-    const supabase = getSupabaseAdmin();
-    const id = crypto.randomUUID();
-    const path = `${req.profile.id}/${id}-${req.file.originalname}`;
+    supabase = getSupabaseAdmin();
+    id = crypto.randomUUID();
+    path = `${req.profile.id}/${id}-${req.file.originalname}`;
     const { error: storageError } = await supabase.storage.from('campus-documents').upload(path, req.file.buffer, { contentType: req.file.mimetype, upsert: false });
     if (storageError) throw storageError;
+    uploadedToStorage = true;
     const { data: document, error: dbError } = await supabase.from('documents').insert({
       id, uploaded_by: req.profile.id, title: req.file.originalname.replace(/\.[^.]+$/, ''), file_name: req.file.originalname,
       file_path: path, file_type: req.file.mimetype, file_size: req.file.size, visibility: req.body.visibility || 'private', processing_status: 'processing',
     }).select().single();
     if (dbError) throw dbError;
+    documentCreated = true;
     const text = await extractText(req.file.buffer, req.file.mimetype, req.file.originalname);
     const chunks = chunkText(text);
     if (chunks.length) {
-      const embeddings = await embedTexts(chunks);
+      const embeddings = await embedTexts(chunks, 'RETRIEVAL_DOCUMENT');
       const rows = chunks.map((chunk, index) => ({ document_id: id, chunk_text: chunk, chunk_index: index, embedding: embeddings[index], metadata: { fileName: req.file.originalname } }));
       const { error: chunkError } = await supabase.from('document_chunks').insert(rows);
       if (chunkError) throw chunkError;
     }
-    await supabase.from('documents').update({ processing_status: 'completed', updated_at: new Date().toISOString() }).eq('id', id);
-    return ok(res, document, 'Document uploaded and processed', 201);
+    const { error: updateError } = await supabase.from('documents').update({ processing_status: 'completed', updated_at: new Date().toISOString() }).eq('id', id);
+    if (updateError) throw updateError;
+    return ok(res, { ...document, processing_status: 'completed' }, 'Document uploaded and processed', 201);
   } catch (e) {
-    return error(res, 500, e.message, 'DOCUMENT_PROCESSING_ERROR');
+    const cleanupErrors = [];
+    if (documentCreated) {
+      try {
+        const { error: cleanupError } = await supabase.from('documents').delete().eq('id', id);
+        if (cleanupError) cleanupErrors.push(cleanupError.message);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError.message);
+      }
+    }
+    if (uploadedToStorage) {
+      try {
+        const { error: cleanupError } = await supabase.storage.from('campus-documents').remove([path]);
+        if (cleanupError) cleanupErrors.push(cleanupError.message);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError.message);
+      }
+    }
+    const message = cleanupErrors.length
+      ? `${e.message}; upload cleanup failed: ${cleanupErrors.join('; ')}`
+      : e.message;
+    return error(res, 500, message, 'DOCUMENT_PROCESSING_ERROR');
   }
 });
 
@@ -256,7 +284,7 @@ app.post('/api/v1/documents/:id/query', authenticate, async (req, res) => {
     const supabase = getSupabaseAdmin();
     const { data: document } = await supabase.from('documents').select('*').eq('id', req.params.id).maybeSingle();
     if (!document || (document.visibility === 'private' && document.uploaded_by !== req.profile.id && req.profile.role !== 'admin')) return error(res, 403, 'Document access denied', 'FORBIDDEN');
-    const [queryEmbedding] = await embedTexts([question]);
+    const [queryEmbedding] = await embedTexts([question], 'RETRIEVAL_QUERY');
     const { data: chunks } = await supabase.rpc('match_document_chunks', { query_embedding: queryEmbedding, match_count: 5, document_id_filter: document.id });
     const context = (chunks || []).map((chunk, index) => `[Source ${index + 1}: ${document.file_name}]\n${chunk.chunk_text}`).join('\n\n');
     const result = await orchestrateChat({ profile: req.profile, message: question, documentContext: context });
