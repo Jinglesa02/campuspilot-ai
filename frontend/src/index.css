@@ -7,3 +7,32 @@ button, input, textarea, select { font: inherit; }
 button { cursor: pointer; }
 .scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
 .scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 999px; }
+
+html.dark { color-scheme: dark; }
+html.dark body { color: #e2e8f0; background-color: #0f172a; }
+html.dark .bg-white { background-color: #111827; }
+html.dark [class~="bg-white/95"] { background-color: rgb(15 23 42 / 95%); }
+html.dark .bg-slate-50 { background-color: #0b1220; }
+html.dark .bg-slate-100 { background-color: #1e293b; }
+html.dark .bg-slate-200 { background-color: #334155; }
+html.dark .border-slate-50,
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .border-slate-300 { border-color: #334155; }
+html.dark .text-slate-900 { color: #f8fafc; }
+html.dark .text-slate-800 { color: #e2e8f0; }
+html.dark .text-slate-700,
+html.dark .text-slate-600 { color: #cbd5e1; }
+html.dark .text-slate-500,
+html.dark .text-slate-400 { color: #94a3b8; }
+html.dark .bg-blue-50 { background-color: #172554; }
+html.dark .text-blue-700 { color: #bfdbfe; }
+html.dark .bg-violet-100 { background-color: #4c1d95; }
+html.dark .text-violet-700 { color: #ddd6fe; }
+html.dark [class~="hover:bg-slate-50"]:hover { background-color: #1e293b; }
+html.dark [class~="hover:bg-slate-100"]:hover { background-color: #334155; }
+html.dark input:not([type="checkbox"]):not([type="radio"]),
+html.dark textarea,
+html.dark select { color: #e2e8f0; background-color: #1e293b; border-color: #475569; }
+html.dark input::placeholder,
+html.dark textarea::placeholder { color: #94a3b8; }

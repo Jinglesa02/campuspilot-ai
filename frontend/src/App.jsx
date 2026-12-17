@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { ThemeProvider } from './context/ThemeContext';
 import AppShell from './components/layout/AppShell';
 import Landing from './pages/Landing';
 import AuthPage from './pages/AuthPage';
@@ -24,26 +25,28 @@ function Protected({ children, roles }) {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <BrowserRouter>
-        <Routes>
-          <Route path="/" element={<Landing />} />
-          <Route path="/auth" element={<AuthPage />} />
-          <Route element={<Protected><AppShell /></Protected>}>
-            <Route path="/dashboard" element={<Dashboard />} />
-            <Route path="/chat" element={<Chat />} />
-            <Route path="/documents" element={<Documents />} />
-            <Route path="/attendance" element={<Attendance />} />
-            <Route path="/timetable" element={<Timetable />} />
-            <Route path="/exams" element={<Exams />} />
-            <Route path="/analytics" element={<Analytics />} />
-            <Route path="/faculty" element={<Protected roles={['faculty','admin']}><Faculty /></Protected>} />
-            <Route path="/admin" element={<Protected roles={['admin']}><Admin /></Protected>} />
-            <Route path="/settings" element={<Settings />} />
-          </Route>
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </BrowserRouter>
-    </AuthProvider>
+    <ThemeProvider>
+      <AuthProvider>
+        <BrowserRouter>
+          <Routes>
+            <Route path="/" element={<Landing />} />
+            <Route path="/auth" element={<AuthPage />} />
+            <Route element={<Protected><AppShell /></Protected>}>
+              <Route path="/dashboard" element={<Dashboard />} />
+              <Route path="/chat" element={<Chat />} />
+              <Route path="/documents" element={<Documents />} />
+              <Route path="/attendance" element={<Attendance />} />
+              <Route path="/timetable" element={<Timetable />} />
+              <Route path="/exams" element={<Exams />} />
+              <Route path="/analytics" element={<Analytics />} />
+              <Route path="/faculty" element={<Protected roles={['faculty','admin']}><Faculty /></Protected>} />
+              <Route path="/admin" element={<Protected roles={['admin']}><Admin /></Protected>} />
+              <Route path="/settings" element={<Settings />} />
+            </Route>
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </BrowserRouter>
+      </AuthProvider>
+    </ThemeProvider>
   );
 }
