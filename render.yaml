@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: campuspilot-api
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3-flash-preview
+      - key: EMBEDDING_MODEL
+        value: text-embedding-004
+      - key: FRONTEND_URL
+        sync: false
