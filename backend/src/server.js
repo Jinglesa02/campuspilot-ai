@@ -10,12 +10,20 @@ const { getSupabaseAdmin } = require('./config/supabase');
 const { orchestrateChat } = require('./ai/orchestrator');
 const { extractText, chunkText } = require('./rag/documentParser');
 const { embedTexts } = require('./rag/embeddings');
+const { findScheduleConflict, validatePersonalClass } = require('./timetable/validation');
+const campusKnowledge = require('./data/campus-knowledge.json');
 
 const app = express();
 app.use(helmet());
 app.use(cors({ origin: process.env.FRONTEND_URL?.split(',') || true, credentials: true }));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/v1', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-7' }));
+app.use('/api/v1/chat', rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  handler: (_req, res) => error(res, 429, 'Too many chat requests. Please wait a few minutes and try again.', 'RATE_LIMITED'),
+}));
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 const ok = (res, data, message = 'Request completed successfully', status = 200) =>
@@ -23,11 +31,97 @@ const ok = (res, data, message = 'Request completed successfully', status = 200)
 const error = (res, status, message, code) =>
   res.status(status).json({ success: false, message, error: { code } });
 
+const CHAT_AGENTS = new Set(['general', 'academic-tutor', 'coding', 'exam-preparation', 'college-information', 'career', 'research']);
+const MAX_CHAT_LENGTH = 6000;
+
+function validateChatInput(message, agentType) {
+  if (typeof message !== 'string' || !message.trim()) return 'Message is required';
+  if (message.length > MAX_CHAT_LENGTH) return `Message must be ${MAX_CHAT_LENGTH} characters or fewer`;
+  if (agentType && !CHAT_AGENTS.has(agentType)) return 'Invalid assistant mode';
+  return null;
+}
+
+async function streamChat(req, res, conversationId) {
+  const { message, agentType = 'general' } = req.body;
+  const validationError = validateChatInput(message, agentType);
+  if (validationError) return error(res, 400, validationError, 'VALIDATION_ERROR');
+  const supabase = getSupabaseAdmin();
+  let targetConversationId = conversationId || req.body.conversationId;
+  let targetAgent = agentType;
+
+  if (targetConversationId) {
+    const { data: conversation, error: conversationError } = await supabase.from('conversations')
+      .select('id,user_id,agent_type').eq('id', targetConversationId).eq('user_id', req.profile.id).maybeSingle();
+    if (conversationError) return error(res, 500, conversationError.message, 'DATABASE_ERROR');
+    if (!conversation) return error(res, 404, 'Conversation not found', 'NOT_FOUND');
+    if (!req.body.agentType) targetAgent = conversation.agent_type || 'general';
+  } else {
+    const { data: conversation, error: createError } = await supabase.from('conversations').insert({
+      user_id: req.profile.id, title: message.trim().slice(0, 60), agent_type: targetAgent,
+    }).select('id').single();
+    if (createError) return error(res, 500, createError.message, 'DATABASE_ERROR');
+    targetConversationId = conversation.id;
+  }
+
+  const { error: userMessageError } = await supabase.from('messages').insert({
+    conversation_id: targetConversationId, sender: 'user', content: message.trim(),
+  });
+  if (userMessageError) return error(res, 500, userMessageError.message, 'DATABASE_ERROR');
+
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  res.status(200).set({
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.flushHeaders();
+  try {
+    const result = await orchestrateChat({
+      profile: req.profile,
+      message: message.trim(),
+      agentType: targetAgent,
+      timeZone: req.get('x-timezone') || 'UTC',
+      signal: controller.signal,
+      onToken: (text) => {
+        if (!res.destroyed) res.write(`event: token\ndata: ${JSON.stringify({ text })}\n\n`);
+      },
+    });
+    const { data: assistantMessage, error: assistantError } = await supabase.from('messages').insert({
+      conversation_id: targetConversationId,
+      sender: 'assistant',
+      content: result.text,
+      metadata: { intent: result.intent, citations: result.citations },
+    }).select('id').single();
+    if (assistantError) throw assistantError;
+    const { error: updateError } = await supabase.from('conversations').update({ updated_at: new Date().toISOString() }).eq('id', targetConversationId);
+    if (updateError) throw updateError;
+    if (!res.destroyed) res.write(`event: done\ndata: ${JSON.stringify({
+      conversationId: targetConversationId,
+      messageId: assistantMessage.id,
+      intent: result.intent,
+      citations: result.citations,
+    })}\n\n`);
+  } catch (e) {
+    console.error('Streaming chat failed:', e.message);
+    if (!res.destroyed) res.write(`event: error\ndata: ${JSON.stringify({ message: 'CampusPilot could not complete this answer. Please try again.' })}\n\n`);
+  } finally {
+    if (!res.destroyed) res.end();
+  }
+}
+
 app.get('/api/health', (_req, res) => ok(res, { status: 'healthy' }));
 app.get('/api/v1/config/status', (_req, res) => ok(res, {
   supabase: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY),
   gemini: Boolean(process.env.GEMINI_API_KEY),
 }));
+app.get('/api/v1/public/campus-knowledge', (_req, res) => {
+  res.set('Cache-Control', 'public, max-age=300');
+  return ok(res, campusKnowledge);
+});
 app.get('/api/v1/auth/profile', authenticate, (req, res) => ok(res, req.profile));
 
 app.post('/api/v1/auth/register', async (req, res) => {
@@ -51,36 +145,59 @@ app.post('/api/v1/auth/register', async (req, res) => {
 app.post('/api/v1/chat', authenticate, async (req, res) => {
   try {
     const { message, conversationId, agentType = 'general' } = req.body;
-    if (!message?.trim()) return error(res, 400, 'Message is required', 'VALIDATION_ERROR');
+    const validationError = validateChatInput(message, agentType);
+    if (validationError) return error(res, 400, validationError, 'VALIDATION_ERROR');
     const supabase = getSupabaseAdmin();
     let conversationIdToUse = conversationId;
-    if (!conversationIdToUse) {
+    if (conversationIdToUse) {
+      const { data: conversation, error: conversationError } = await supabase.from('conversations').select('id')
+        .eq('id', conversationIdToUse).eq('user_id', req.profile.id).maybeSingle();
+      if (conversationError) throw conversationError;
+      if (!conversation) return error(res, 404, 'Conversation not found', 'NOT_FOUND');
+    } else {
       const { data, error: createError } = await supabase.from('conversations').insert({
-        user_id: req.profile.id, title: message.slice(0, 60), agent_type: agentType,
+        user_id: req.profile.id, title: message.trim().slice(0, 60), agent_type: agentType,
       }).select().single();
       if (createError) throw createError;
       conversationIdToUse = data.id;
     }
-    await supabase.from('messages').insert({ conversation_id: conversationIdToUse, sender: 'user', content: message });
-    const result = await orchestrateChat({ profile: req.profile, message, agentType });
-    await supabase.from('messages').insert({ conversation_id: conversationIdToUse, sender: 'assistant', content: result.text, metadata: { intent: result.intent, citations: result.citations } });
-    await supabase.from('conversations').update({ updated_at: new Date().toISOString() }).eq('id', conversationIdToUse);
-    return ok(res, { conversationId: conversationIdToUse, message: result.text, intent: result.intent, citations: result.citations });
+    const { error: userMessageError } = await supabase.from('messages').insert({ conversation_id: conversationIdToUse, sender: 'user', content: message.trim() });
+    if (userMessageError) throw userMessageError;
+    const result = await orchestrateChat({ profile: req.profile, message: message.trim(), agentType, timeZone: req.get('x-timezone') || 'UTC' });
+    const { data: assistantMessage, error: assistantError } = await supabase.from('messages').insert({
+      conversation_id: conversationIdToUse, sender: 'assistant', content: result.text,
+      metadata: { intent: result.intent, citations: result.citations },
+    }).select('id').single();
+    if (assistantError) throw assistantError;
+    const { error: updateError } = await supabase.from('conversations').update({ updated_at: new Date().toISOString() }).eq('id', conversationIdToUse);
+    if (updateError) throw updateError;
+    return ok(res, { conversationId: conversationIdToUse, messageId: assistantMessage.id, message: result.text, intent: result.intent, citations: result.citations });
   } catch (e) { return error(res, 500, e.message, 'AI_ERROR'); }
 });
+
+app.post('/api/v1/chat/stream', authenticate, async (req, res) => streamChat(req, res));
+app.post('/api/v1/chat/conversations/:id/messages/stream', authenticate, async (req, res) => streamChat(req, res, req.params.id));
 
 app.post('/api/v1/chat/conversations/:id/messages', authenticate, async (req, res) => {
   try {
     const { message, agentType = 'general' } = req.body;
-    if (!message?.trim()) return error(res, 400, 'Message is required', 'VALIDATION_ERROR');
+    const validationError = validateChatInput(message, agentType);
+    if (validationError) return error(res, 400, validationError, 'VALIDATION_ERROR');
     const supabase = getSupabaseAdmin();
-    const { data: conversation } = await supabase.from('conversations').select('*').eq('id', req.params.id).eq('user_id', req.profile.id).maybeSingle();
+    const { data: conversation, error: conversationError } = await supabase.from('conversations').select('*').eq('id', req.params.id).eq('user_id', req.profile.id).maybeSingle();
+    if (conversationError) throw conversationError;
     if (!conversation) return error(res, 404, 'Conversation not found', 'NOT_FOUND');
-    await supabase.from('messages').insert({ conversation_id: req.params.id, sender: 'user', content: message });
-    const result = await orchestrateChat({ profile: req.profile, message, agentType: agentType || conversation.agent_type });
-    await supabase.from('messages').insert({ conversation_id: req.params.id, sender: 'assistant', content: result.text, metadata: { intent: result.intent, citations: result.citations } });
-    await supabase.from('conversations').update({ updated_at: new Date().toISOString() }).eq('id', req.params.id);
-    return ok(res, { message: result.text, intent: result.intent, citations: result.citations }, 'Message completed', 201);
+    const { error: userMessageError } = await supabase.from('messages').insert({ conversation_id: req.params.id, sender: 'user', content: message.trim() });
+    if (userMessageError) throw userMessageError;
+    const result = await orchestrateChat({ profile: req.profile, message: message.trim(), agentType: agentType || conversation.agent_type, timeZone: req.get('x-timezone') || 'UTC' });
+    const { data: assistantMessage, error: assistantError } = await supabase.from('messages').insert({
+      conversation_id: req.params.id, sender: 'assistant', content: result.text,
+      metadata: { intent: result.intent, citations: result.citations },
+    }).select('id').single();
+    if (assistantError) throw assistantError;
+    const { error: updateError } = await supabase.from('conversations').update({ updated_at: new Date().toISOString() }).eq('id', req.params.id);
+    if (updateError) throw updateError;
+    return ok(res, { messageId: assistantMessage.id, message: result.text, intent: result.intent, citations: result.citations }, 'Message completed', 201);
   } catch (e) { return error(res, 500, e.message, 'AI_ERROR'); }
 });
 
@@ -94,9 +211,119 @@ app.get('/api/v1/chat/conversations', authenticate, async (req, res) => {
 app.get('/api/v1/chat/conversations/:id', authenticate, async (req, res) => {
   const supabase = getSupabaseAdmin();
   const { data: conversation, error: conversationError } = await supabase.from('conversations').select('*').eq('id', req.params.id).eq('user_id', req.profile.id).maybeSingle();
-  if (conversationError || !conversation) return error(res, 404, 'Conversation not found', 'NOT_FOUND');
-  const { data: messages } = await supabase.from('messages').select('*').eq('conversation_id', req.params.id).order('created_at');
-  return ok(res, { ...conversation, messages: messages || [] });
+  if (conversationError) return error(res, 500, conversationError.message, 'DATABASE_ERROR');
+  if (!conversation) return error(res, 404, 'Conversation not found', 'NOT_FOUND');
+  const { data: messages, error: messagesError } = await supabase.from('messages').select('*').eq('conversation_id', req.params.id).order('created_at');
+  if (messagesError) return error(res, 500, messagesError.message, 'DATABASE_ERROR');
+  const assistantIds = (messages || []).filter((message) => message.sender === 'assistant').map((message) => message.id);
+  let feedbackByMessage = new Map();
+  if (assistantIds.length) {
+    const { data: feedback, error: feedbackError } = await supabase.from('answer_feedback').select('message_id,rating')
+      .eq('user_id', req.profile.id).in('message_id', assistantIds);
+    if (feedbackError) return error(res, 500, feedbackError.message, 'DATABASE_ERROR');
+    feedbackByMessage = new Map((feedback || []).map((item) => [item.message_id, item]));
+  }
+  return ok(res, { ...conversation, messages: (messages || []).map((message) => ({ ...message, feedback: feedbackByMessage.get(message.id) || null })) });
+});
+
+app.post('/api/v1/chat/feedback', authenticate, async (req, res) => {
+  const { messageId, rating } = req.body;
+  const comment = typeof req.body.comment === 'string' ? req.body.comment.trim() : '';
+  if (!messageId || !['up', 'down'].includes(rating) || comment.length > 1000) {
+    return error(res, 400, 'An answer and a thumbs-up/down rating are required; comments may be at most 1000 characters', 'VALIDATION_ERROR');
+  }
+  const supabase = getSupabaseAdmin();
+  const { data: message, error: messageError } = await supabase.from('messages').select('id,conversation_id,sender')
+    .eq('id', messageId).maybeSingle();
+  if (messageError) return error(res, 500, messageError.message, 'DATABASE_ERROR');
+  if (!message || message.sender !== 'assistant') return error(res, 404, 'Assistant answer not found', 'NOT_FOUND');
+  const { data: conversation, error: conversationError } = await supabase.from('conversations').select('id')
+    .eq('id', message.conversation_id).eq('user_id', req.profile.id).maybeSingle();
+  if (conversationError) return error(res, 500, conversationError.message, 'DATABASE_ERROR');
+  if (!conversation) return error(res, 404, 'Assistant answer not found', 'NOT_FOUND');
+  const { data, error: feedbackError } = await supabase.from('answer_feedback').upsert({
+    user_id: req.profile.id, message_id: message.id, rating, comment, updated_at: new Date().toISOString(),
+  }, { onConflict: 'user_id,message_id' }).select().single();
+  if (feedbackError) return error(res, 500, feedbackError.message, 'DATABASE_ERROR');
+  return ok(res, data, 'Feedback saved');
+});
+
+app.post('/api/v1/feedback', authenticate, async (req, res) => {
+  const message = typeof req.body.message === 'string' ? req.body.message.trim() : '';
+  const category = req.body.category || 'general';
+  if (!message || message.length > 2000 || !['general', 'bug', 'feature', 'accessibility'].includes(category)) {
+    return error(res, 400, 'Enter a message (up to 2000 characters) and choose a valid feedback category', 'VALIDATION_ERROR');
+  }
+  const supabase = getSupabaseAdmin();
+  const { data, error: feedbackError } = await supabase.from('user_feedback')
+    .insert({ user_id: req.profile.id, category, message }).select('id,category,created_at').single();
+  if (feedbackError) return error(res, 500, feedbackError.message, 'DATABASE_ERROR');
+  return ok(res, data, 'Feedback sent to your campus administrator', 201);
+});
+
+app.get('/api/v1/reminders', authenticate, async (req, res) => {
+  const supabase = getSupabaseAdmin();
+  const { data, error: remindersError } = await supabase.from('reminders').select('*')
+    .eq('user_id', req.profile.id).order('remind_at').limit(100);
+  if (remindersError) return error(res, 500, remindersError.message, 'DATABASE_ERROR');
+  return ok(res, data || []);
+});
+
+app.post('/api/v1/reminders', authenticate, async (req, res) => {
+  const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+  const details = typeof req.body.details === 'string' ? req.body.details.trim() : '';
+  const category = req.body.category || 'custom';
+  const remindAt = new Date(req.body.remind_at);
+  if (!title || title.length > 120 || details.length > 500 || !['deadline', 'event', 'exam', 'custom'].includes(category)
+    || !Number.isFinite(remindAt.getTime()) || remindAt.getTime() <= Date.now()) {
+    return error(res, 400, 'Enter a reminder title, valid category, optional details, and a future date and time', 'VALIDATION_ERROR');
+  }
+  const supabase = getSupabaseAdmin();
+  const { data, error: insertError } = await supabase.from('reminders').insert({
+    user_id: req.profile.id, title, details, category, remind_at: remindAt.toISOString(),
+  }).select().single();
+  if (insertError) return error(res, 500, insertError.message, 'DATABASE_ERROR');
+  return ok(res, data, 'Reminder created', 201);
+});
+
+app.post('/api/v1/reminders/:id/acknowledge', authenticate, async (req, res) => {
+  const supabase = getSupabaseAdmin();
+  const { data, error: updateError } = await supabase.from('reminders').update({ notified_at: new Date().toISOString() })
+    .eq('id', req.params.id).eq('user_id', req.profile.id).is('notified_at', null).select().maybeSingle();
+  if (updateError) return error(res, 500, updateError.message, 'DATABASE_ERROR');
+  return ok(res, data, 'Reminder acknowledged');
+});
+
+app.delete('/api/v1/reminders/:id', authenticate, async (req, res) => {
+  const supabase = getSupabaseAdmin();
+  const { data, error: deleteError } = await supabase.from('reminders').delete()
+    .eq('id', req.params.id).eq('user_id', req.profile.id).select().maybeSingle();
+  if (deleteError) return error(res, 500, deleteError.message, 'DATABASE_ERROR');
+  if (!data) return error(res, 404, 'Reminder not found', 'NOT_FOUND');
+  return ok(res, null, 'Reminder deleted');
+});
+
+app.get('/api/v1/admin/feedback', authenticate, requireRole('admin'), async (_req, res) => {
+  const supabase = getSupabaseAdmin();
+  const [general, answers] = await Promise.all([
+    supabase.from('user_feedback').select('id,user_id,category,message,status,created_at,profiles(full_name,email)')
+      .order('created_at', { ascending: false }).limit(200),
+    supabase.from('answer_feedback').select('id,user_id,message_id,rating,comment,created_at,profiles(full_name,email),messages(content)')
+      .order('created_at', { ascending: false }).limit(200),
+  ]);
+  if (general.error) return error(res, 500, general.error.message, 'DATABASE_ERROR');
+  if (answers.error) return error(res, 500, answers.error.message, 'DATABASE_ERROR');
+  const data = [
+    ...(general.data || []),
+    ...(answers.data || []).map((item) => ({
+      ...item,
+      category: 'AI answer',
+      message: item.comment || `User rated an AI answer as ${item.rating === 'up' ? 'helpful' : 'not helpful'}.`,
+      answerText: item.messages?.content || '',
+      status: 'new',
+    })),
+  ].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return ok(res, data);
 });
 
 app.delete('/api/v1/chat/conversations/:id', authenticate, async (req, res) => {
@@ -146,6 +373,106 @@ app.get('/api/v1/timetable/today', authenticate, async (req, res) => {
   const day = new Date().getDay();
   const { data } = await supabase.from('timetable').select('*,subjects(subject_name,subject_code),profiles(full_name)').eq('day_of_week', day).order('start_time');
   return ok(res, data || []);
+});
+
+app.get('/api/v1/timetable/personal', authenticate, async (req, res) => {
+  const supabase = getSupabaseAdmin();
+  const { data, error: dbError } = await supabase.from('personal_timetable').select('*')
+    .eq('user_id', req.profile.id).order('day_of_week').order('start_time');
+  if (dbError) return error(res, 500, dbError.message, 'DATABASE_ERROR');
+  return ok(res, data || []);
+});
+
+app.post('/api/v1/timetable/personal', authenticate, async (req, res) => {
+  const validated = validatePersonalClass(req.body);
+  if (validated.error) return error(res, 400, validated.error, 'VALIDATION_ERROR');
+  const supabase = getSupabaseAdmin();
+  const { data: existing, error: listError } = await supabase.from('personal_timetable').select('*').eq('user_id', req.profile.id);
+  if (listError) return error(res, 500, listError.message, 'DATABASE_ERROR');
+  const conflict = findScheduleConflict(validated.value, existing || []);
+  if (conflict) return error(res, 409, `This overlaps with ${conflict.subject} (${conflict.start_time.slice(0, 5)}–${conflict.end_time.slice(0, 5)}).`, 'SCHEDULE_CONFLICT');
+  const { data, error: insertError } = await supabase.from('personal_timetable').insert({
+    ...validated.value, user_id: req.profile.id,
+  }).select().single();
+  if (insertError) return error(res, 500, insertError.message, 'DATABASE_ERROR');
+  return ok(res, data, 'Class added', 201);
+});
+
+app.post('/api/v1/timetable/personal/import', authenticate, async (req, res) => {
+  const { entries } = req.body;
+  if (!Array.isArray(entries) || entries.length === 0 || entries.length > 300) {
+    return error(res, 400, 'Import must contain between 1 and 300 classes', 'VALIDATION_ERROR');
+  }
+  const normalized = [];
+  for (const [index, entry] of entries.entries()) {
+    const validated = validatePersonalClass(entry);
+    if (validated.error) return error(res, 400, `Row ${index + 1}: ${validated.error}`, 'VALIDATION_ERROR');
+    const conflict = findScheduleConflict(validated.value, normalized);
+    if (conflict) return error(res, 409, `Rows ${index + 1} and ${normalized.indexOf(conflict) + 1} overlap`, 'SCHEDULE_CONFLICT');
+    normalized.push(validated.value);
+  }
+
+  const supabase = getSupabaseAdmin();
+  const { data: existing, error: listError } = await supabase.from('personal_timetable').select('*').eq('user_id', req.profile.id);
+  if (listError) return error(res, 500, listError.message, 'DATABASE_ERROR');
+  const conflict = normalized.find((entry) => findScheduleConflict(entry, existing || []));
+  if (conflict) return error(res, 409, `Imported class ${conflict.subject} overlaps with an existing class`, 'SCHEDULE_CONFLICT');
+
+  const { data, error: insertError } = await supabase.from('personal_timetable')
+    .insert(normalized.map((entry) => ({ ...entry, user_id: req.profile.id }))).select();
+  if (insertError) return error(res, 500, insertError.message, 'DATABASE_ERROR');
+  return ok(res, data || [], 'Classes imported', 201);
+});
+
+app.delete('/api/v1/timetable/personal', authenticate, async (req, res) => {
+  const supabase = getSupabaseAdmin();
+  const { error: deleteError } = await supabase.from('personal_timetable').delete().eq('user_id', req.profile.id);
+  if (deleteError) return error(res, 500, deleteError.message, 'DATABASE_ERROR');
+  return ok(res, null, 'Personal timetable cleared');
+});
+
+app.put('/api/v1/timetable/personal/reset', authenticate, async (req, res) => {
+  const { entries } = req.body;
+  if (!Array.isArray(entries) || entries.length > 300) return error(res, 400, 'Reset data must contain at most 300 classes', 'VALIDATION_ERROR');
+  const normalized = [];
+  for (const [index, entry] of entries.entries()) {
+    const validated = validatePersonalClass(entry);
+    if (validated.error) return error(res, 400, `Row ${index + 1}: ${validated.error}`, 'VALIDATION_ERROR');
+    const conflict = findScheduleConflict(validated.value, normalized);
+    if (conflict) return error(res, 409, `Rows ${index + 1} and ${normalized.indexOf(conflict) + 1} overlap`, 'SCHEDULE_CONFLICT');
+    normalized.push(validated.value);
+  }
+  const supabase = getSupabaseAdmin();
+  const { data, error: resetError } = await supabase.rpc('replace_personal_timetable', {
+    p_user_id: req.profile.id, p_entries: normalized,
+  });
+  if (resetError) return error(res, 500, resetError.message, 'DATABASE_ERROR');
+  return ok(res, data || [], 'Personal timetable reset');
+});
+
+app.put('/api/v1/timetable/personal/:id', authenticate, async (req, res) => {
+  const validated = validatePersonalClass(req.body);
+  if (validated.error) return error(res, 400, validated.error, 'VALIDATION_ERROR');
+  const supabase = getSupabaseAdmin();
+  const { data: existing, error: listError } = await supabase.from('personal_timetable').select('*').eq('user_id', req.profile.id);
+  if (listError) return error(res, 500, listError.message, 'DATABASE_ERROR');
+  const conflict = findScheduleConflict(validated.value, existing || [], req.params.id);
+  if (conflict) return error(res, 409, `This overlaps with ${conflict.subject} (${conflict.start_time.slice(0, 5)}–${conflict.end_time.slice(0, 5)}).`, 'SCHEDULE_CONFLICT');
+  const { data, error: updateError } = await supabase.from('personal_timetable').update({
+    ...validated.value, updated_at: new Date().toISOString(),
+  }).eq('id', req.params.id).eq('user_id', req.profile.id).select().maybeSingle();
+  if (updateError) return error(res, 500, updateError.message, 'DATABASE_ERROR');
+  if (!data) return error(res, 404, 'Class not found', 'NOT_FOUND');
+  return ok(res, data, 'Class updated');
+});
+
+app.delete('/api/v1/timetable/personal/:id', authenticate, async (req, res) => {
+  const supabase = getSupabaseAdmin();
+  const { data, error: deleteError } = await supabase.from('personal_timetable').delete()
+    .eq('id', req.params.id).eq('user_id', req.profile.id).select().maybeSingle();
+  if (deleteError) return error(res, 500, deleteError.message, 'DATABASE_ERROR');
+  if (!data) return error(res, 404, 'Class not found', 'NOT_FOUND');
+  return ok(res, null, 'Class deleted');
 });
 
 app.get('/api/v1/exams', authenticate, async (req, res) => {

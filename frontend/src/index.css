@@ -2,9 +2,11 @@
 
 :root { font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; color: #0f172a; background: #f8fafc; }
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; min-height: 100vh; }
+body { margin: 0; min-width: 0; min-height: 100vh; }
 button, input, textarea, select { font: inherit; }
 button { cursor: pointer; }
+a { text-underline-offset: 3px; }
+:focus-visible { outline: 3px solid #2563eb; outline-offset: 3px; }
 .scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
 .scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 999px; }
 

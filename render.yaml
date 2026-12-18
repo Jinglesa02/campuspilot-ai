@@ -17,6 +17,6 @@ services:
       - key: GEMINI_MODEL
         value: gemini-3-flash-preview
       - key: EMBEDDING_MODEL
-        value: text-embedding-004
+        value: gemini-embedding-001
       - key: FRONTEND_URL
         sync: false

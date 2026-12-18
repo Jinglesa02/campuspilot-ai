@@ -6,7 +6,7 @@ import { useAuth } from '../context/AuthContext';
 export default function AuthPage() {
   const [params] = useSearchParams();
   const [mode, setMode] = useState(params.get('mode') === 'register' ? 'register' : 'login');
-  const [form, setForm] = useState({ fullName:'', email:'', password:'', role:'student' });
+  const [form, setForm] = useState({ fullName:'', email:'', password:'' });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const { login, register } = useAuth();
@@ -35,7 +35,6 @@ export default function AuthPage() {
         {mode === 'register' && <label className="mb-4 block text-sm font-medium">Full name<input required value={form.fullName} onChange={(e)=>setForm({...form,fullName:e.target.value})} className="mt-2 h-12 w-full rounded-xl border border-slate-200 px-3 outline-none focus:border-blue-500"/></label>}
         <label className="mb-4 block text-sm font-medium">Email<input required type="email" value={form.email} onChange={(e)=>setForm({...form,email:e.target.value})} className="mt-2 h-12 w-full rounded-xl border border-slate-200 px-3 outline-none focus:border-blue-500"/></label>
         <label className="mb-4 block text-sm font-medium">Password<input required type="password" minLength={8} value={form.password} onChange={(e)=>setForm({...form,password:e.target.value})} className="mt-2 h-12 w-full rounded-xl border border-slate-200 px-3 outline-none focus:border-blue-500"/></label>
-        {mode === 'register' && <label className="mb-5 block text-sm font-medium">Role<select value={form.role} onChange={(e)=>setForm({...form,role:e.target.value})} className="mt-2 h-12 w-full rounded-xl border border-slate-200 px-3"><option value="student">Student</option><option value="faculty">Faculty</option><option value="admin">Administrator</option></select></label>}
         {error && <div className="mb-4 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}
         <button disabled={busy} className="h-12 w-full rounded-xl bg-blue-600 font-semibold text-white hover:bg-blue-700 disabled:opacity-60">{busy ? 'Please wait...' : mode === 'login' ? 'Sign in' : 'Create account'}</button>
         <button type="button" onClick={()=>setMode(mode === 'login'?'register':'login')} className="mt-5 w-full text-sm text-slate-600">{mode === 'login' ? 'New to CampusPilot? Create account' : 'Already have an account? Sign in'}</button>

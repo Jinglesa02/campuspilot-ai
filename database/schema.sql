@@ -45,6 +45,17 @@ create table if not exists timetable (
   created_at timestamptz not null default now()
 );
 
+create table if not exists personal_timetable (
+  id uuid primary key default gen_random_uuid(), user_id uuid not null references profiles(id) on delete cascade,
+  subject text not null, day_of_week integer not null check (day_of_week between 0 and 6),
+  start_time time not null, end_time time not null check (end_time > start_time),
+  room text not null default '', faculty text not null default '',
+  class_type text not null default 'lecture' check (class_type in ('lecture','lab','tutorial')),
+  color text not null default '#3b82f6' check (color ~ '^#[0-9A-Fa-f]{6}$'),
+  notes text not null default '', created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
 create table if not exists exams (
   id uuid primary key default gen_random_uuid(), subject_id uuid references subjects(id) on delete cascade,
   exam_name text not null, exam_date date not null, start_time time, end_time time, room_number text,
@@ -61,6 +72,29 @@ create table if not exists messages (
   id uuid primary key default gen_random_uuid(), conversation_id uuid references conversations(id) on delete cascade,
   sender text not null check (sender in ('user','assistant','system')), content text not null,
   metadata jsonb not null default '{}', created_at timestamptz not null default now()
+);
+
+create table if not exists answer_feedback (
+  id uuid primary key default gen_random_uuid(), user_id uuid not null references profiles(id) on delete cascade,
+  message_id uuid not null references messages(id) on delete cascade,
+  rating text not null check (rating in ('up','down')), comment text not null default '',
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now(),
+  unique(user_id, message_id)
+);
+
+create table if not exists user_feedback (
+  id uuid primary key default gen_random_uuid(), user_id uuid not null references profiles(id) on delete cascade,
+  category text not null default 'general', message text not null,
+  status text not null default 'new' check (status in ('new','reviewed','resolved')),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists reminders (
+  id uuid primary key default gen_random_uuid(), user_id uuid not null references profiles(id) on delete cascade,
+  title text not null, details text not null default '',
+  category text not null default 'custom' check (category in ('deadline','event','exam','custom')),
+  remind_at timestamptz not null, notified_at timestamptz,
+  created_at timestamptz not null default now()
 );
 
 create table if not exists documents (
@@ -118,11 +152,42 @@ create table if not exists audit_logs (
 create index if not exists attendance_student_subject_idx on attendance(student_id, subject_id);
 create index if not exists attendance_date_idx on attendance(class_date);
 create index if not exists timetable_lookup_idx on timetable(day_of_week, start_time);
+create index if not exists personal_timetable_user_day_idx on personal_timetable(user_id, day_of_week, start_time);
 create index if not exists exams_date_idx on exams(exam_date);
 create index if not exists messages_conversation_idx on messages(conversation_id, created_at);
+create index if not exists answer_feedback_user_idx on answer_feedback(user_id, created_at);
+create index if not exists user_feedback_user_idx on user_feedback(user_id, created_at);
+create index if not exists reminders_due_idx on reminders(user_id, remind_at) where notified_at is null;
 create index if not exists announcements_role_idx on announcements(target_role, published_at);
 create index if not exists document_chunks_document_idx on document_chunks(document_id);
 create index if not exists document_chunks_embedding_idx on document_chunks using hnsw (embedding vector_cosine_ops);
+
+create or replace function public.replace_personal_timetable(p_user_id uuid, p_entries jsonb)
+returns setof public.personal_timetable
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'Only the application service can replace a personal timetable';
+  end if;
+  delete from public.personal_timetable where user_id = p_user_id;
+  insert into public.personal_timetable (
+    user_id, subject, day_of_week, start_time, end_time, room, faculty, class_type, color, notes
+  )
+  select p_user_id, entry.subject, entry.day_of_week, entry.start_time::time, entry.end_time::time,
+    entry.room, entry.faculty, entry.class_type, entry.color, entry.notes
+  from jsonb_to_recordset(p_entries) as entry(
+    subject text, day_of_week integer, start_time text, end_time text, room text,
+    faculty text, class_type text, color text, notes text
+  );
+  return query select * from public.personal_timetable where user_id = p_user_id order by day_of_week, start_time;
+end;
+$$;
+
+revoke all on function public.replace_personal_timetable(uuid, jsonb) from public, anon, authenticated;
+grant execute on function public.replace_personal_timetable(uuid, jsonb) to service_role;
 
 create or replace function public.handle_new_user()
 returns trigger language plpgsql security definer set search_path = public as $$
@@ -132,7 +197,7 @@ begin
     new.id,
     coalesce(new.raw_user_meta_data->>'full_name', ''),
     coalesce(new.email, ''),
-    coalesce(new.raw_user_meta_data->>'role', 'student')
+    'student'
   )
   on conflict (id) do update set
     full_name = excluded.full_name,
@@ -158,3 +223,20 @@ language sql stable as $$
   order by dc.embedding <=> query_embedding
   limit match_count;
 $$;
+
+create or replace function match_accessible_document_chunks(
+  query_embedding vector(768), match_count integer, request_user_id uuid, request_role text
+)
+returns table(id uuid, document_id uuid, file_name text, chunk_text text, similarity float)
+language sql stable security definer set search_path = public as $$
+  select dc.id, d.id, d.file_name, dc.chunk_text, 1 - (dc.embedding <=> query_embedding) as similarity
+  from document_chunks dc
+  join documents d on d.id = dc.document_id
+  where d.processing_status = 'completed'
+    and (d.uploaded_by = request_user_id or d.visibility = 'college' or request_role = 'admin')
+  order by dc.embedding <=> query_embedding
+  limit match_count;
+$$;
+
+revoke all on function public.match_accessible_document_chunks(vector, integer, uuid, text) from public, anon, authenticated;
+grant execute on function public.match_accessible_document_chunks(vector, integer, uuid, text) to service_role;

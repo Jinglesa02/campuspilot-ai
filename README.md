@@ -8,9 +8,9 @@ CampusPilot AI is a role-aware campus assistant built with React, Tailwind CSS, 
 - Gemini-backed chat with conversation history and agent modes
 - PDF, DOCX, and TXT document processing with pgvector RAG retrieval
 - Attendance summaries and target calculations
-- Daily and weekly timetable views
+- User-editable timetable with guest local storage, account sync, conflict detection, imports, and calendar exports
 - Examination schedules and AI practice-question generation
-- Announcements, notifications, learning analytics, faculty tools, and admin user management
+- Streaming chat with document citations, answer feedback, campus knowledge, reminders, notifications, learning analytics, faculty tools, and admin user management
 - Responsive desktop, tablet, and mobile UI
 
 ## Project structure
@@ -19,8 +19,7 @@ CampusPilot AI is a role-aware campus assistant built with React, Tailwind CSS, 
 - `backend/`: Express API, Gemini orchestration, authentication, and RAG services
 - `database/schema.sql`: PostgreSQL and pgvector schema
 - `database/policies.sql`: Supabase Row Level Security policies
-- `documentation/`: setup and architecture documentation
-- `tests/`: Vitest unit and API tests
+- `tests/`: Node.js built-in test runner tests
 
 ## Prerequisites
 
@@ -47,7 +46,7 @@ Copy `.env.example` to `.env` and provide credentials.
 cp .env.example backend/.env
 ```
 
-Set the frontend environment variables in `frontend/.env.local`:
+Copy `frontend/.env.example` to `frontend/.env.local` and set the frontend variables:
 
 ```text
 VITE_SUPABASE_URL=...
@@ -70,6 +69,15 @@ FRONTEND_URL=http://localhost:5173
 `SUPABASE_URL` is the **Project URL** shown in Supabase project settings. Use the same URL for `VITE_SUPABASE_URL`; do not use the PostgreSQL connection string or append `/rest/v1`. The backend connects through Supabase's API, so `DATABASE_URL` is not required or currently used.
 
 Never place the Supabase service-role key or Gemini API key in frontend environment variables.
+
+## Campus data and schedules
+
+- Personal timetable entries for guests stay in that browser's `localStorage`; signed-in users use the `personal_timetable` table in Supabase and can sync across devices.
+- Before enabling personal schedules, apply the current `database/schema.sql` and `database/policies.sql` in the Supabase SQL Editor. The API only reads/writes each authenticated user's rows.
+- Optional official timetable templates are read from `frontend/public/data/timetable.json`. Populate the `entries` array with objects containing `branch`, `year`, `section`, `subject`, `day_of_week` (0=Sunday through 6=Saturday), `start_time`, `end_time`, plus optional `room`, `faculty`, `type`, `color`, and `notes`.
+- The current base timetable includes the Department of Computer Science and Engineering **CSE / VI semester / C section** schedule shown for Academic Year 2026-27. It contains the regular lectures, WT lab, elective slots, BA/ES classes and labs, student activities, and Saturday add-on programs.
+- Public campus events, FAQs, and department contacts are maintained in `backend/src/data/campus-knowledge.json`, in `events`, `faqs`, and `departmentContacts` arrays. Keep those entries public and verify contact details before publishing.
+- Authenticated users can add deadline, event, or exam reminders. Browser alerts are opt-in and only fire while CampusPilot is open; the reminders are also visible in the in-app notifications panel.
 
 ## Run locally
 
@@ -113,6 +121,8 @@ Core endpoint groups:
 - `/exams/*`
 - `/documents/*`
 - `/notifications/*`
+- `/reminders/*`
+- `/feedback`
 - `/admin/*`
 
 ## Deployment
@@ -122,9 +132,16 @@ Core endpoint groups:
 1. Import the GitHub repository into Vercel.
 2. Set the project root directory to `frontend/`.
 3. Use the default Vite build command and `dist` output directory.
-4. Set `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `VITE_API_BASE_URL`.
+4. Set the three frontend variables listed in `frontend/.env.example`: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `VITE_API_BASE_URL`.
 5. Set `VITE_API_BASE_URL` to `https://<your-render-service>.onrender.com/api/v1`.
 6. Deploy. `frontend/vercel.json` keeps client-side routes working on refresh.
+
+#### Custom domain
+
+1. Add your domain in the Vercel project’s **Settings → Domains**.
+2. Follow the DNS records Vercel provides at your domain registrar and wait for verification.
+3. Use the verified HTTPS origin in Supabase Auth’s allowed redirect URLs and in the backend `FRONTEND_URL`.
+4. Update the Open Graph image URLs in `frontend/index.html` if the canonical deployment hostname changes.
 
 ### Backend (Render or equivalent)
 

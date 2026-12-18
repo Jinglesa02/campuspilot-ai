@@ -24,6 +24,17 @@ export default function Landing() {
         </div>
         <div className="mt-20 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{features.map(([Icon,title,copy]) => <div key={title} className="rounded-2xl border border-slate-800 bg-slate-900/40 p-5"><Icon className="h-5 w-5 text-blue-400"/><h3 className="mt-4 font-semibold">{title}</h3><p className="mt-2 text-sm leading-6 text-slate-400">{copy}</p></div>)}</div>
       </main>
+      <footer className="border-t border-slate-800 px-5 py-7 text-sm text-slate-400">
+        <div className="mx-auto flex max-w-7xl flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <p>© 2026 CampusPilot AI</p>
+          <nav aria-label="Footer" className="flex flex-wrap gap-x-5 gap-y-2">
+            <Link to="/about" className="hover:text-white">About</Link>
+            <Link to="/campus" className="hover:text-white">Campus information</Link>
+            <Link to="/contact" className="hover:text-white">Contact and feedback</Link>
+            <Link to="/privacy" className="hover:text-white">Privacy</Link>
+          </nav>
+        </div>
+      </footer>
     </div>
   );
 }

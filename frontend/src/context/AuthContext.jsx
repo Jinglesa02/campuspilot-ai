@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import { supabase } from '../services/supabase';
+import { api } from '../services/api';
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
@@ -28,11 +29,11 @@ export function AuthProvider({ children }) {
   const value = {
     supabase, session, profile, loading,
     login: (email, password) => supabase.auth.signInWithPassword({ email, password }),
-    register: async ({ email, password, fullName, role }) => {
-      const base = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
-      const response = await fetch(`${base}/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, fullName, role }) });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.message);
+    register: async ({ email, password, fullName }) => {
+      await api('/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({ email, password, fullName }),
+      });
       return supabase.auth.signInWithPassword({ email, password });
     },
     logout: () => supabase.auth.signOut(),
