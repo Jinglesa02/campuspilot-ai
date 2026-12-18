@@ -2,6 +2,8 @@
 
 CampusPilot AI is a role-aware campus assistant built with React, Tailwind CSS, Express, Supabase PostgreSQL, Supabase Auth/Storage, and Google Gemini.
 
+**Live website:** [https://campuspilot-ai-lemon.vercel.app/](https://campuspilot-ai-lemon.vercel.app/)
+
 ## Features
 
 - Student, faculty, and administrator authentication and role-based access
